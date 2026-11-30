@@ -6,7 +6,7 @@ import { getSettings, saveSettings, createGist, pullGist } from './gist.js';
 import { fetchWeather, fetchHistoricalConditions, fetchTriggerWindow, fetchHistSeries } from './weather.js';
 import { fetchBiotope } from './osm.js';
 import { fetchForestTrees, fetchMushroomObservations } from './inat.js';
-import { scoreFromConditions, statusFromScore, projectDayScore, scoreSpeciesList, projectSpeciesScores, detectTPVEvents, computeWFI, computeWFIDetail, checkSeasonClosed, predictSeasonClose } from './scoring.js';
+import { scoreFromConditions, statusFromScore, projectDayScore, scoreSpeciesList, projectSpeciesScores, detectTPVEvents, computeWFI, computeWFIDetail, checkSeasonClosed, predictSeasonClose, getBiotopeCorrections, applyBiotopeCorrections } from './scoring.js';
 import { scoreFromConditionsMDI } from './scoring-mdi.js';
 
 let state = null;
@@ -19,6 +19,20 @@ let scoringMode = 'classic'; // 'classic' | 'mdi'
 /** Вернуть активную scoring-функцию по текущему режиму. */
 function getScoreFn() {
   return scoringMode === 'mdi' ? scoreFromConditionsMDI : scoreFromConditions;
+}
+
+/**
+ * Вернуть scoring-функцию с учётом биотопа локации.
+ * Если у loc есть loc.biotope — оборачивает getScoreFn() в функцию,
+ * которая применяет поправочные коэффициенты перед скорингом.
+ * При отсутствии биотопа или известных поправок — возвращает getScoreFn() as-is.
+ */
+function getScoreFnForLoc(loc) {
+  const baseFn = getScoreFn();
+  if (!loc?.biotope) return baseFn;
+  const factors = getBiotopeCorrections(loc.biotope);
+  if (!factors) return baseFn;
+  return (c, sp) => baseFn(applyBiotopeCorrections(c, factors), sp);
 }
 
 /**
@@ -682,7 +696,8 @@ function renderLocationComparison() {
     </div>`;
 
     const general  = projectDayScore(w.hist, w.fc, 0);
-    const spScores = loc.species?.length ? projectSpeciesScores(w.hist, w.fc, 0, loc.species, getScoreFn()) : [];
+    const locScoreFn = getScoreFnForLoc(loc);
+    const spScores = loc.species?.length ? projectSpeciesScores(w.hist, w.fc, 0, loc.species, locScoreFn) : [];
     const best     = spScores[0] || null;
     const health   = best ? quickHealthScore(general.soilM, general.soilT, w.fc.tMax[0], w.fc.tMin[0], general.frostInLast7Days, best.species) : null;
     const score    = best ? Math.round(Math.sqrt(best.score * health)) : general.score;
@@ -692,7 +707,7 @@ function renderLocationComparison() {
     const fcLen3 = Math.min(5, w.fc.dates.length);
     const fcDots = Array.from({ length: fcLen3 }, (_, i) => {
       const g2  = projectDayScore(w.hist, w.fc, i);
-      const sp2 = loc.species?.length ? projectSpeciesScores(w.hist, w.fc, i, loc.species, getScoreFn()) : [];
+      const sp2 = loc.species?.length ? projectSpeciesScores(w.hist, w.fc, i, loc.species, locScoreFn) : [];
       const b2  = sp2[0];
       const h2  = b2 ? quickHealthScore(g2.soilM, g2.soilT, w.fc.tMax[i], w.fc.tMin[i], g2.frostInLast7Days, b2.species) : null;
       const s2  = b2 ? Math.round(Math.sqrt(b2.score * h2)) : g2.score;
@@ -853,11 +868,17 @@ function renderDashboard() {
   }
 
   const todayScore = projectDayScore(w.hist, w.fc, 0);
+  const locScoreFn = getScoreFnForLoc(loc);
   const todaySpeciesScores = loc.species?.length
-    ? projectSpeciesScores(w.hist, w.fc, 0, loc.species, getScoreFn())
+    ? projectSpeciesScores(w.hist, w.fc, 0, loc.species, locScoreFn)
     : [];
   // Всегда вычисляем альтернативный алгоритм для отображения второго балла
-  const altScoreFn = scoringMode === 'mdi' ? scoreFromConditions : scoreFromConditionsMDI;
+  // Альтернативный алгоритм тоже оборачивается биотоп-поправкой если задан биотоп
+  const altBaseFn = scoringMode === 'mdi' ? scoreFromConditions : scoreFromConditionsMDI;
+  const altBiotopeFactors = loc?.biotope ? getBiotopeCorrections(loc.biotope) : null;
+  const altScoreFn = altBiotopeFactors
+    ? (c, sp) => altBaseFn(applyBiotopeCorrections(c, altBiotopeFactors), sp)
+    : altBaseFn;
   const todayAltScores = loc.species?.length
     ? projectSpeciesScores(w.hist, w.fc, 0, loc.species, altScoreFn)
     : [];
@@ -869,7 +890,7 @@ function renderDashboard() {
   const nextDays = Array.from({ length: fcLen }, (_, i) => {
     const general = projectDayScore(w.hist, w.fc, i);
     if (!loc.species?.length) return { ...general, hint: null };
-    const shifted = projectSpeciesScores(w.hist, w.fc, i, loc.species, getScoreFn());
+    const shifted = projectSpeciesScores(w.hist, w.fc, i, loc.species, locScoreFn);
     if (!shifted.length) return { ...general, hint: null, allSpecies: [] };
     // Per-species blend: √(triggerScore × healthScore), health uses species-specific thresholds
     const blended = shifted.map(sp => {
@@ -1172,15 +1193,15 @@ function renderDashboard() {
   const soilTFc   = [...Array(histLen).fill(null), ...(w.fc.soilT?.length
       ? w.fc.soilT.map(v => v != null ? parseFloat(v.toFixed(1)) : null)
       : forecastDays.map(d => d.soilT))];
-  const scoreFn = getScoreFn();
+  const chartScoreFn = getScoreFnForLoc(loc);
   const scoreHist = w.hist.dates.map((date, i) => {
     const rain10d = w.hist.rain.slice(Math.max(0, i-13), i+1).reduce((a,b) => a+(b||0), 0);
     const c = { soilT: w.hist.soilT[i], soilM: w.hist.soilM[i], rain10d,
                 tMax: w.hist.tMax?.[i] ?? null, tMin: w.hist.tMin[i], date,
                 frostInLast7Days: w.hist.tMin.slice(Math.max(0,i-6),i+1).some(t=>t<0) };
     if (c.soilT == null || c.soilM == null) return null;
-    const spScores = loc.species?.length ? loc.species.map(sp => scoreFn(c, sp)).filter(s => s !== null) : [];
-    return spScores.length ? Math.max(...spScores) : scoreFn(c, null);
+    const spScores = loc.species?.length ? loc.species.map(sp => chartScoreFn(c, sp)).filter(s => s !== null) : [];
+    return spScores.length ? Math.max(...spScores) : chartScoreFn(c, null);
   });
   // Для линии графика используем generalScore (условия с rain gate, без лага) —
   // это та же формула что и у исторической линии, скачка на границе факт/прогноз нет.

@@ -216,6 +216,93 @@ export function statusFromScore(score) {
   return 'red';
 }
 
+// ======================================================
+// Биотоп-коррекции (Forest canopy corrections)
+// ======================================================
+// Лесной полог снижает: осадки (кроновый перехват), VPD (задержание пара),
+// почвенную температуру (затенение + влажная подстилка).
+// Источники: Rutter 1971; Eggelsmann 1971; Decision Prompt D (Opus/Carbon 2025).
+
+/**
+ * Determine biotope correction factors for a location.
+ * @param {string[]} biotope - loc.biotope array from OSM (e.g. ['Лес (хвойный) [Picea abies]'])
+ * @returns {{ rainFactor, vpdFactor, soilTOffsetFn, type } | null}
+ *   rainFactor:    multiply rain10d, rain26d, maxDayRain14d
+ *   vpdFactor:     multiply effective vpdHighDays count (approximation)
+ *   soilTOffsetFn: (month) => °C offset  (month 1=Jan)
+ *   type:          debug label (e.g. 'spruce', 'mixed', …)
+ */
+export function getBiotopeCorrections(biotope) {
+  if (!biotope?.length) return null;
+  const BC = CONFIG.biotopeCorrections;
+  if (!BC) return null;
+
+  // Find first forest-type label in the array
+  for (const label of biotope) {
+    if (typeof label !== 'string') continue;
+
+    // Check for specific tree species first (highest precision)
+    if (label.includes('Picea') || label.includes('picea')) {
+      return _makeFactors(BC.spruce, 'spruce');
+    }
+    if (label.includes('Pinus') || label.includes('pinus')) {
+      return _makeFactors(BC.pine, 'pine');
+    }
+    // Generic хвойный (needleleaved, species unknown)
+    if (label.includes('хвойный') || label.includes('needleleaved')) {
+      return _makeFactors(BC.coniferMix, 'coniferMix');
+    }
+    if (label.includes('смешанный') || label.includes('mixed')) {
+      return _makeFactors(BC.mixed, 'mixed');
+    }
+    if (label.includes('лиственный') || label.includes('broadleaved')) {
+      return _makeFactors(BC.broadleaved, 'broadleaved');
+    }
+    // Generic 'Лес' label — no correction (open understory assumed)
+  }
+  return null;
+}
+
+function _makeFactors(entry, type) {
+  if (!entry) return null;
+  return {
+    rainFactor:    entry.rainFactor,
+    vpdFactor:     entry.vpdFactor,
+    soilTOffsetFn: (month) => entry.soilTOffset?.[month] ?? 0,
+    type,
+  };
+}
+
+/**
+ * Apply biotope corrections to a conditions object.
+ * Returns a new shallow copy — does NOT mutate the original.
+ *
+ * Applies:
+ *   rain10d       *= rainFactor  (canopy intercept)
+ *   rain26d       *= rainFactor  (if present)
+ *   maxDayRain14d *= rainFactor  (if present)
+ *   vpdHighDays    = round(vpdHighDays * vpdFactor)  (damped VPD under canopy)
+ *   soilT         += soilTOffset(month)  (cooler/warmer under canopy by season)
+ *
+ * @param {Object} c - conditions object
+ * @param {{ rainFactor, vpdFactor, soilTOffsetFn }} factors - from getBiotopeCorrections
+ * @returns {Object} corrected conditions
+ */
+export function applyBiotopeCorrections(c, factors) {
+  if (!c || !factors) return c;
+  const { rainFactor, vpdFactor, soilTOffsetFn } = factors;
+  const month = c.date ? new Date(c.date).getMonth() + 1 : 0;
+  const soilTDelta = soilTOffsetFn ? soilTOffsetFn(month) : 0;
+
+  const adj = { ...c };
+  adj.rain10d  = parseFloat(((c.rain10d  ?? 0) * rainFactor).toFixed(1));
+  if (c.rain26d       != null) adj.rain26d       = parseFloat((c.rain26d       * rainFactor).toFixed(1));
+  if (c.maxDayRain14d != null) adj.maxDayRain14d = parseFloat((c.maxDayRain14d * rainFactor).toFixed(1));
+  if (c.vpdHighDays   != null) adj.vpdHighDays   = Math.round(c.vpdHighDays * vpdFactor);
+  if (c.soilT         != null) adj.soilT         = parseFloat((c.soilT + soilTDelta).toFixed(1));
+  return adj;
+}
+
 /**
  * Score a list of species for the same conditions.
  * Returns array of { species, score, status, lag, note } sorted by score desc.
