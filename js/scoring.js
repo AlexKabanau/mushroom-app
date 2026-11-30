@@ -217,6 +217,36 @@ export function statusFromScore(score) {
 }
 
 // ======================================================
+// Prior-year host stress (carry-over effect)
+// ======================================================
+// Dry summer → weakened host tree → less mycelium → lower autumn fruiting.
+// Source: Büntgen 2015 (lagged rain effect); Tahvanainen 2016 (heat × drought).
+// Applies ONLY to mycorrhizal species — saprotrophic (опёнок) are unaffected.
+
+/** Mycorrhizal species that respond to prior-year host stress. */
+export const MYCORRHIZAL_SPECIES = [
+  'белый', 'подберёзовик', 'подосиновик', 'лисичка',
+  'рыжик', 'маслёнок', 'польский гриб', 'груздь настоящий', 'чёрный груздь', 'моховик'
+];
+
+/**
+ * Compute prior-year host stress multiplier from June–August precipitation.
+ * Formula: multiplier = 1 + clamp((rainMm/normalMm - 1), -0.30, +0.10)
+ *   → dry year (112mm, −30%): multiplier = 0.70 (−30% score for mycorrhizal)
+ *   → normal (160mm):         multiplier = 1.00
+ *   → wet year (176mm, +10%): multiplier = 1.10 (+10% bonus capped here)
+ *
+ * @param {number|null} priorRainMm   - prior year Jun-Aug total (mm)
+ * @param {number}      normalRainMm  - normal Jun-Aug rain (160mm for 53.5°N, Minsk 1991-2020)
+ * @returns {number} multiplier in [0.70, 1.10]
+ */
+export function computeHostStressMultiplier(priorRainMm, normalRainMm = 160) {
+  if (priorRainMm == null) return 1.0;
+  const delta = Math.max(-0.30, Math.min(0.10, (priorRainMm / normalRainMm) - 1));
+  return parseFloat((1 + delta).toFixed(3));
+}
+
+// ======================================================
 // Биотоп-коррекции (Forest canopy corrections)
 // ======================================================
 // Лесной полог снижает: осадки (кроновый перехват), VPD (задержание пара),

@@ -146,6 +146,27 @@ export async function fetchWeather(lat, lon) {
 }
 
 /**
+ * Fetch total June–August precipitation for a given year at a location.
+ * Used for prior-year host stress (mycorrhizal species carry-over effect).
+ * @param {number} lat
+ * @param {number} lon
+ * @param {number} year  - e.g. 2025 (prior year)
+ * @returns {Promise<number|null>}  total mm rounded to integer, or null on error
+ */
+export async function fetchPriorYearRain(lat, lon, year) {
+  const url = `${CONFIG.endpoints.openMeteoArchive}?latitude=${lat}&longitude=${lon}`
+    + `&start_date=${year}-06-01&end_date=${year}-08-31`
+    + `&daily=precipitation_sum`
+    + `&timezone=${encodeURIComponent(CONFIG.timezone)}`;
+  try {
+    const data = await omFetch(url);
+    if (!data?.daily?.precipitation_sum?.length) return null;
+    const total = data.daily.precipitation_sum.reduce((a, b) => a + (b || 0), 0);
+    return Math.round(total);
+  } catch { return null; }
+}
+
+/**
  * Fetch a daily time-series (dates, rain, tMax, tMin) ending at endDate, going back
  * lookbackDays days. Used by detectTPVEvents for Wave Freshness Index (WFI) calculation.
  * Returns { dates[], rain[], tMax[], tMin[] } or null on error.

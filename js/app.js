@@ -3,10 +3,10 @@ import { CONFIG } from './config.js';
 import { requireAuth, logout } from './auth.js';
 import { loadLocal, saveAndSync, pullAndMerge } from './storage.js';
 import { getSettings, saveSettings, createGist, pullGist } from './gist.js';
-import { fetchWeather, fetchHistoricalConditions, fetchTriggerWindow, fetchHistSeries } from './weather.js';
+import { fetchWeather, fetchHistoricalConditions, fetchTriggerWindow, fetchHistSeries, fetchPriorYearRain } from './weather.js';
 import { fetchBiotope } from './osm.js';
 import { fetchForestTrees, fetchMushroomObservations } from './inat.js';
-import { scoreFromConditions, statusFromScore, projectDayScore, scoreSpeciesList, projectSpeciesScores, detectTPVEvents, computeWFI, computeWFIDetail, checkSeasonClosed, predictSeasonClose, getBiotopeCorrections, applyBiotopeCorrections } from './scoring.js';
+import { scoreFromConditions, statusFromScore, projectDayScore, scoreSpeciesList, projectSpeciesScores, detectTPVEvents, computeWFI, computeWFIDetail, checkSeasonClosed, predictSeasonClose, getBiotopeCorrections, applyBiotopeCorrections, MYCORRHIZAL_SPECIES, computeHostStressMultiplier } from './scoring.js';
 import { scoreFromConditionsMDI } from './scoring-mdi.js';
 
 let state = null;
@@ -22,17 +22,41 @@ function getScoreFn() {
 }
 
 /**
- * Вернуть scoring-функцию с учётом биотопа локации.
- * Если у loc есть loc.biotope — оборачивает getScoreFn() в функцию,
- * которая применяет поправочные коэффициенты перед скорингом.
- * При отсутствии биотопа или известных поправок — возвращает getScoreFn() as-is.
+ * Вернуть scoring-функцию с учётом биотопа и prior-year host stress локации.
+ *
+ * Слои (применяются в порядке):
+ *   1. baseFn — classic или MDI (от getScoreFn / altMode)
+ *   2. biotope — canopy intercept + VPD + soilT offset (если loc.biotope задан)
+ *   3. hostStress — prior-year multiplier для микоризных видов
+ *      (хранится в state.weather[loc.id].hostStressMultiplier, загружается через
+ *       ensureHostStressAll() из localStorage / open-meteo)
+ *
+ * @param {Object}  loc      - location object (needs .biotope and .id)
+ * @param {boolean} altMode  - если true, использует альтернативный алгоритм
+ *                             (MDI↔classic, противоположный текущему scoringMode)
  */
-function getScoreFnForLoc(loc) {
-  const baseFn = getScoreFn();
-  if (!loc?.biotope) return baseFn;
-  const factors = getBiotopeCorrections(loc.biotope);
-  if (!factors) return baseFn;
-  return (c, sp) => baseFn(applyBiotopeCorrections(c, factors), sp);
+function getScoreFnForLoc(loc, altMode = false) {
+  // 1. Base algorithm
+  const baseFn = altMode
+    ? (scoringMode === 'mdi' ? scoreFromConditions : scoreFromConditionsMDI)
+    : getScoreFn();
+
+  // 2. Biotope correction wrapper
+  const factors = loc?.biotope ? getBiotopeCorrections(loc.biotope) : null;
+  const withBiotope = factors
+    ? (c, sp) => baseFn(applyBiotopeCorrections(c, factors), sp)
+    : baseFn;
+
+  // 3. Prior-year host stress multiplier for mycorrhizal species
+  const hostMult = state?.weather?.[loc?.id]?.hostStressMultiplier ?? 1.0;
+  if (hostMult === 1.0) return withBiotope;
+
+  return (c, sp) => {
+    const raw = withBiotope(c, sp);
+    if (raw === null) return null;
+    if (!MYCORRHIZAL_SPECIES.includes(sp)) return raw;
+    return Math.max(0, Math.min(100, Math.round(raw * hostMult)));
+  };
 }
 
 /**
@@ -189,6 +213,10 @@ async function init() {
   attachEventHandlers();
   renderAll();
   await refreshWeatherIfStale();
+  // Load prior-year host stress from cache (or fetch if cache miss).
+  // If syncAllWeather() just ran (weather was stale), this is a cheap cache-read.
+  await ensureHostStressAll();
+  renderDashboard(); // re-render with host stress multipliers applied
 }
 
 async function refreshWeatherIfStale() {
@@ -212,9 +240,43 @@ async function syncAllWeather() {
       if (!loc.elevation && w.elevation) loc.elevation = Math.round(w.elevation);
     } catch (e) { console.warn('weather fail', loc.name, e); }
   }
+  await ensureHostStressAll();
   saveAndSync(state);
   renderDashboard();
   showToast('Погода обновлена');
+}
+
+/**
+ * Загружает prior-year host stress для всех локаций (один раз в год).
+ *
+ * Алгоритм:
+ *  1. Проверяем localStorage: ключ `hostStress_${locId}_${priorYear}`.
+ *  2. Если кэш есть — берём из него (быстрый путь, 0 сетевых запросов).
+ *  3. Если кэша нет — один запрос Open-Meteo Archive за июн–авг предыдущего года.
+ *  4. Вычисляем multiplier = computeHostStressMultiplier(mm) → [0.70..1.10].
+ *  5. Сохраняем в state.weather[loc.id].hostStressMultiplier.
+ *
+ * Вызывается при инициализации и после каждого syncAllWeather().
+ * После смены года старые ключи остаются в localStorage безвредно.
+ */
+async function ensureHostStressAll() {
+  const priorYear = new Date().getFullYear() - 1;
+  for (const loc of state.locations) {
+    const cacheKey = `hostStress_${loc.id}_${priorYear}`;
+    let rainMm;
+    const cached = localStorage.getItem(cacheKey);
+    if (cached !== null) {
+      rainMm = parseInt(cached, 10);
+    } else {
+      try {
+        rainMm = await fetchPriorYearRain(loc.lat, loc.lon, priorYear);
+        if (rainMm !== null) localStorage.setItem(cacheKey, String(rainMm));
+      } catch { rainMm = null; }
+    }
+    if (state.weather[loc.id]) {
+      state.weather[loc.id].hostStressMultiplier = computeHostStressMultiplier(rainMm);
+    }
+  }
 }
 
 async function syncBiotope(locId) {
@@ -873,12 +935,8 @@ function renderDashboard() {
     ? projectSpeciesScores(w.hist, w.fc, 0, loc.species, locScoreFn)
     : [];
   // Всегда вычисляем альтернативный алгоритм для отображения второго балла
-  // Альтернативный алгоритм тоже оборачивается биотоп-поправкой если задан биотоп
-  const altBaseFn = scoringMode === 'mdi' ? scoreFromConditions : scoreFromConditionsMDI;
-  const altBiotopeFactors = loc?.biotope ? getBiotopeCorrections(loc.biotope) : null;
-  const altScoreFn = altBiotopeFactors
-    ? (c, sp) => altBaseFn(applyBiotopeCorrections(c, altBiotopeFactors), sp)
-    : altBaseFn;
+  // getScoreFnForLoc(loc, true) = alt algorithm + biotope + host stress
+  const altScoreFn = getScoreFnForLoc(loc, true);
   const todayAltScores = loc.species?.length
     ? projectSpeciesScores(w.hist, w.fc, 0, loc.species, altScoreFn)
     : [];
